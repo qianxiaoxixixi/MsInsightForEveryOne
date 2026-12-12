@@ -24,6 +24,8 @@ const capabilityFactories = {
         executable: definition.executable,
         argsPrefix: definition.argsPrefix,
         defaultTimeoutMs: definition.timeoutMs,
+        maxConcurrency: definition.maxConcurrency ?? 1,
+        maxQueueLength: definition.maxQueueLength ?? 16,
         cwd: context.cwd,
     }),
 };

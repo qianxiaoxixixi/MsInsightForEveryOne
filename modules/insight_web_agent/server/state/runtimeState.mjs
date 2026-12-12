@@ -83,7 +83,9 @@ export const publicState = (state) => ({
     agentCapabilities: publicCapabilities(state),
     availableCommands: state.availableCommands,
     availableSkills: state.availableSkills.map(({ name, description }) => ({ name, description })),
-    availableCapabilities: state.availableCapabilities.map(({ name, description }) => ({ name, description })),
+    availableCapabilities: state.availableCapabilities.map(({ name, description, kind }) => ({
+        name, description, ...(kind ? { kind } : {}),
+    })),
     activeContext: state.activeContext,
 });
 

@@ -8,12 +8,13 @@
  */
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
+import { createSecretCrypto } from "../../security/secretCrypto.mjs";
 
 const execFileAsync = promisify(execFile);
 const moduleRoot = fileURLToPath(new URL("../../..", import.meta.url));
@@ -22,7 +23,7 @@ const configModuleUrl = new URL("../../config/index.mjs", import.meta.url).href;
 const loadConfigInChild = (rootDir, env = {}, resourceDir = moduleRoot) => execFileAsync(process.execPath, [
     "--input-type=module",
     "--eval",
-    "const { config } = await import(process.env.TEST_CONFIG_MODULE_URL); process.stdout.write(JSON.stringify({ activeAgentName: config.activeAgentName, configuredCapabilities: config.configuredCapabilities, memoryTuningPrompt: config.memoryTuningPrompt, slowCardAnalysisPrompt: config.slowCardAnalysisPrompt }));",
+    "const { config } = await import(process.env.TEST_CONFIG_MODULE_URL); process.stdout.write(JSON.stringify({ activeAgentName: config.activeAgentName, configuredCapabilities: config.configuredCapabilities, configuredMcpServers: Object.keys(config.configuredMcpServers), memoryTuningPrompt: config.memoryTuningPrompt, slowCardAnalysisPrompt: config.slowCardAnalysisPrompt }));",
 ], {
     cwd: dirname(fileURLToPath(import.meta.url)),
     env: {
@@ -47,6 +48,8 @@ test("Node startup creates missing ACP configuration files", async (t) => {
 
     const agentConfig = JSON.parse(await readFile(join(rootDir, "agent-servers.json"), "utf8"));
     const nativeConfig = JSON.parse(await readFile(join(rootDir, "msinsight-native.json"), "utf8"));
+    const capabilityConfig = JSON.parse(await readFile(join(rootDir, "capability-center.json"), "utf8"));
+    assert.deepEqual(capabilityConfig, { schemaVersion: 1, capabilities: [], mcpServers: {} });
     assert.deepEqual(agentConfig, { agentServers: [] });
     assert.equal(nativeConfig.name, undefined);
     assert.equal(nativeConfig.model, bundledNativeConfig.model);
@@ -107,19 +110,48 @@ test("injects the capability-center pt-snap command into the memory assistant pr
     if (process.platform !== "win32") await chmod(python, 0o700);
     await writeFile(join(resourceDir, "capability-center.json"), `${JSON.stringify({
         schemaVersion: 1,
+        capabilities: [],
+        mcpServers: {},
+    })}\n`, "utf8");
+    await writeFile(join(resourceDir, "prompts", "memory-tuning-assistant.md"), "Env:\n\n{{PT_SNAP_COMMAND}}\n", "utf8");
+
+    const capabilityConfig = {
+        schemaVersion: 1,
         capabilities: [{
             type: "cli",
             name: "pt_snap",
             command: { default: [{ executable: `./python dir/${pythonName}`, argsPrefix: ["-m", "pt_snap_cli.cli"] }] },
         }],
-    })}\n`, "utf8");
-    await writeFile(join(resourceDir, "prompts", "memory-tuning-assistant.md"), "Env:\n\n{{PT_SNAP_COMMAND}}\n", "utf8");
-
+        mcpServers: { local: { command: process.execPath } },
+    };
+    await writeFile(join(rootDir, "capability-center.json"), JSON.stringify(capabilityConfig), "utf8");
     const { stdout } = await loadConfigInChild(rootDir, {}, resourceDir);
-    const prompt = JSON.parse(stdout.trim()).memoryTuningPrompt;
+    const loaded = JSON.parse(stdout.trim());
+    assert.deepEqual(loaded.configuredMcpServers, ["local"]);
+    const prompt = loaded.memoryTuningPrompt;
     const quote = process.platform === "win32" ? "\"" : "'";
     assert.ok(prompt.includes(`${quote}${python}${quote} -m pt_snap_cli.cli`));
     assert.equal(prompt.includes("{{PT_SNAP_COMMAND}}"), false);
+});
+
+test("an older capability file receives the bundled profiler without overwriting local settings", {
+    skip: !["win32", "darwin"].includes(process.platform),
+}, async t => {
+    const root = await mkdtemp(join(tmpdir(), "insight msprof upgrade "));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const resource = join(root, "profiler/server/insight_web_agent");
+    const library = process.platform === "win32" ? "profiler/server/python/Lib" : "python/lib/python3.12";
+    const pkg = join(root, library, "site-packages/msprof_mcp");
+    await mkdir(resource, { recursive: true });
+    await mkdir(pkg, { recursive: true });
+    await writeFile(join(pkg, "server.py"), "");
+    await writeFile(join(resource, "capability-center.json"), await readFile(join(moduleRoot, "capability-center.json")));
+    const file = join(root, "capability-center.json");
+    const previous = JSON.stringify({ schemaVersion: 1, capabilities: [], mcpServers: {} });
+    await writeFile(file, previous);
+    const loaded = await loadConfigInChild(root, {}, resource);
+    assert.deepEqual(JSON.parse(loaded.stdout).configuredMcpServers, ["msprof-mcp"]);
+    assert.equal(await readFile(file, "utf8"), previous);
 });
 
 test("Node startup resolves configured CLI capabilities from PATH", async (t) => {
@@ -156,4 +188,71 @@ test("Node startup never overwrites existing ACP configuration", async (t) => {
     await loadConfigInChild(rootDir, {}, resourceDir);
 
     assert.deepEqual(JSON.parse(await readFile(join(rootDir, "agent-servers.json"), "utf8")), existing);
+});
+
+test("unreadable capability JSON keeps bundled CLI tools and leaves the original file intact", async t => {
+    const root = await mkdtemp(join(tmpdir(), "insight-invalid-capability-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const resource = join(root, "resources");
+    await mkdir(resource);
+    await writeFile(join(resource, "capability-center.json"), JSON.stringify({
+        schemaVersion: 1, capabilities: [{ type: "cli", name: "bundled", executable: process.execPath }],
+    }));
+    const path = join(root, "capability-center.json");
+    const broken = '{"schemaVersion":1,"confidential-value"';
+    await writeFile(path, broken);
+    const { stdout } = await loadConfigInChild(root, {}, resource);
+    assert.deepEqual(JSON.parse(stdout).configuredCapabilities.map(item => item.name), ["bundled"]);
+    assert.equal(await readFile(path, "utf8"), broken);
+    const log = (await readdir(root)).find(name => name.endsWith(".log"));
+    const diagnostics = await readFile(join(root, log), "utf8");
+    assert.match(diagnostics, /Cannot load capability-center.json/);
+    assert.doesNotMatch(diagnostics, /confidential-value/);
+});
+
+test("bad MCP entries and unreadable credentials are isolated without logging their contents", async t => {
+    const root = await mkdtemp(join(tmpdir(), "insight-mcp-isolation-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const keyPath = join(root, "key");
+    const crypto = createSecretCrypto({ keyPath, protectKey: false });
+    const encrypted = crypto.sealAtRest("private-value", "unrelated-binding");
+    const path = join(root, "capability-center.json");
+    const original = JSON.stringify({ schemaVersion: 1, capabilities: [], mcpServers: {
+        invalid: { command: 42, args: ["confidential-argument"] },
+        broken: { url: "https://example.invalid/mcp", headers: { Authorization: encrypted } },
+        healthy: { command: process.execPath },
+    } });
+    await writeFile(path, original);
+    const env = { MSINSIGHT_SECRETS_KEY_PATH: keyPath, MSINSIGHT_SECRETS_DPAPI: "0" };
+    const { stdout } = await loadConfigInChild(root, env, root);
+    assert.deepEqual(JSON.parse(stdout).configuredMcpServers, ["healthy"]);
+    assert.equal(await readFile(path, "utf8"), original);
+    const log = (await readdir(root)).find(name => name.endsWith(".log"));
+    const diagnostics = await readFile(join(root, log), "utf8");
+    assert.match(diagnostics, /entry #1: invalid configuration/);
+    assert.match(diagnostics, /entry #2: credential decryption failed/);
+    assert.doesNotMatch(diagnostics, /private-value|confidential-argument|example\.invalid/);
+    assert.ok(!diagnostics.includes(encrypted));
+});
+
+test("startup accepts workspace MCP ciphertext and migrates previous field bindings", async t => {
+    const root = await mkdtemp(join(tmpdir(), "insight-mcp-migration-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const keyPath = join(root, "key");
+    const crypto = createSecretCrypto({ keyPath, protectKey: false });
+    const binding = "capability-center.json|remote|headers|";
+    const existing = crypto.sealAtRest("existing", binding + "Existing");
+    const previous = crypto.sealAtRest("previous", JSON.stringify(["capability-center.json", "remote", "headers", "Previous"]));
+    const path = join(root, "capability-center.json");
+    await writeFile(path, JSON.stringify({ schemaVersion: 1, capabilities: [], mcpServers: {
+        remote: { url: "https://example.invalid/mcp", headers: { Existing: existing, Previous: previous } },
+    } }));
+    const env = { MSINSIGHT_SECRETS_KEY_PATH: keyPath, MSINSIGHT_SECRETS_DPAPI: "0" };
+    await loadConfigInChild(root, env, root);
+    const persisted = await readFile(path, "utf8");
+    const { headers } = JSON.parse(persisted).mcpServers.remote;
+    assert.equal(headers.Existing, existing);
+    assert.equal(crypto.openAtRest(headers.Previous, binding + "Previous"), "previous");
+    await loadConfigInChild(root, env, root);
+    assert.equal(await readFile(path, "utf8"), persisted);
 });

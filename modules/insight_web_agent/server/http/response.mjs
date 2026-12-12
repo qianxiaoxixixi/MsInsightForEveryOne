@@ -65,7 +65,7 @@ export const applyCors = (req, res, allowedOrigins = []) => {
 };
 
 export const readJson = async (req) => {
-    let body = "";
+    const chunks = [];
     let bytes = 0;
     for await (const chunk of req) {
         bytes += Buffer.byteLength(chunk);
@@ -77,7 +77,7 @@ export const readJson = async (req) => {
                 { limitBytes: MAX_JSON_BODY_BYTES, receivedBytes: bytes },
             );
         }
-        body += chunk;
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
-    return body ? JSON.parse(body) : undefined;
+    return bytes ? JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) : undefined;
 };

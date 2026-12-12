@@ -131,11 +131,14 @@ def build(*, allow_dependency_install=True, jobs=MAKE_JOBS):
     copy_msprof2server_dir()
     move_snapdump2server_dir()
     if IS_WINDOWS or IS_DARWIN:
-        if copy_python_interpreter() != 0:
+        if copy_python_interpreter(install_dependencies=allow_dependency_install) != 0:
             build_log('Failed to copy python interpreter.')
             return -1
         if allow_dependency_install and pip_install_third_party_for_cluster_analysis() != 0:
             build_log('Failed to pip install third party for cluster analysis.')
+            return -1
+        if verify_bundled_profiler() != 0:
+            build_log('Bundled Python failed the msprof-mcp CSV check. Verify server/build/requirements.txt.')
             return -1
     build_log('end build.\n')
     return 0
@@ -172,7 +175,15 @@ def move_snapdump2server_dir():
     shutil.copytree(os.path.join(SCRIPTS_DIR, 'MemSnapDump'), script_target_path)
 
 
-def copy_python_interpreter():
+def skip_preinstalled_analysis_packages(directory, names):
+    # pip may accept stale dist-info while importing a mix of incompatible binary extensions.
+    if os.path.basename(directory) != 'site-packages':
+        return set()
+    ignore = shutil.ignore_patterns('numpy', 'numpy.libs', 'numpy-*', 'pandas', 'pandas.libs', 'pandas-*')
+    return ignore(directory, names)
+
+
+def copy_python_interpreter(*, install_dependencies=False):
     python_interpreter_dir = os.getenv("MINDSTUDIO_INSIGHT_PYTHON_INTERPRETER")
     if not python_interpreter_dir:
         build_log('Environment variable MINDSTUDIO_INSIGHT_PYTHON_INTERPRETER does not exist.')
@@ -192,7 +203,12 @@ def copy_python_interpreter():
         if os.path.exists(att_bin_python_dir):
             shutil.rmtree(att_bin_python_dir)
         # symlinks参数设置为True，macOS上Python解释器目录存在符号链接，如果设置为False会拷贝符号链接指向的对象，浪费磁盘空间
-        shutil.copytree(python_interpreter_dir, att_bin_python_dir, symlinks=True)
+        shutil.copytree(
+            python_interpreter_dir,
+            att_bin_python_dir,
+            symlinks=True,
+            ignore=skip_preinstalled_analysis_packages if install_dependencies else None,
+        )
     except Exception as e:
         build_log(f"Failed to copy Python interpreter to {att_bin_python_dir}. Error: {str(e)}")
         return -1
@@ -200,27 +216,32 @@ def copy_python_interpreter():
     return 0
 
 
-def pip_install_third_party_for_cluster_analysis():
-    gxx_type = get_gxx_type()
-    server_output_dir = os.path.join(OUTPUT_DIR, gxx_type)
-    server_output_bin_dir = os.path.join(server_output_dir, 'bin')
-    server_output_bin_python_dir = os.path.join(server_output_bin_dir, 'python')
+def bundled_python_path():
+    root = os.path.join(OUTPUT_DIR, get_gxx_type(), 'bin', 'python')
+    return os.path.join(root, 'python.exe') if IS_WINDOWS else os.path.join(root, 'bin', 'python3')
 
-    if IS_WINDOWS:
-        python_interpreter_path = os.path.join(server_output_bin_python_dir, 'python.exe')
-    elif IS_DARWIN:
-        python_interpreter_path = os.path.join(server_output_bin_python_dir, 'bin', 'python3')
-    else:
+
+def verify_bundled_profiler():
+    if IS_WINDOWS and platform.machine().lower() != 'amd64':
         return 0
+    if IS_DARWIN and int(platform.release().split('.')[0]) < 24:
+        return 0
+    probe = (
+        'from io import StringIO\n'
+        'import pandas as pd\n'
+        'from msprof_mcp.server import create_server\n'
+        'create_server()\n'
+        'pd.read_csv(StringIO("OP Type,Count\\nMatMul,1\\n"))\n'
+    )
+    return execute_cmd([bundled_python_path(), '-I', '-B', '-c', probe], None)
 
-    # 集群分析工具依赖的三方库在Windows系统和macOS系统上需要安装到构建产物里
-    # requirements.txt包含了通过import *显式导入的三方库和pandas使用到的三方库
-    # 这些三方库各自的依赖也需要安装到构建产物里，所有的直接和间接依赖都写在了requirements.txt中
-    # 依赖关系：
-    # tqdm->colorama
-    # pandas->numpy, python-dateutil, pytz, tzdata
-    # python-dateutil->six
-    # sqlalchemy->greenlet, typing-extensions
+
+def pip_install_third_party_for_cluster_analysis():
+    if not (IS_WINDOWS or IS_DARWIN):
+        return 0
+    python_interpreter_path = bundled_python_path()
+
+    # 集群分析、pt-snap 和 msprof-mcp 共享产品内置 Python。
     # 在复制后的解释器中安装，避免 --target 跳过已有文件并留下重复版本元数据。
     requirements_path = os.path.join(BUILD_DIR, 'requirements.txt')
     pip_install_cmds = [

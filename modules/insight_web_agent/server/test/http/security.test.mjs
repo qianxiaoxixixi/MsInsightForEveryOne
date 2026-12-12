@@ -62,6 +62,18 @@ test("requires the capability for all API routes including SSE", async (t) => {
     })).status, 200);
 });
 
+test("the desktop has no endpoint for reading, editing or reloading the capability file", async t => {
+    const fixture = await startFixture();
+    t.after(() => fixture.server.close());
+    for (const [method, path] of [["GET", ""], ["PUT", ""], ["POST", "/reload-mcp"]]) {
+        const response = await fetch(fixture.url + "/api/capability-config" + path, {
+            method,
+            headers: { authorization: "Bearer test-capability", origin: "http://127.0.0.1:9000" },
+        });
+        assert.equal(response.status, 404);
+    }
+});
+
 test("allows CORS preflight without a capability token", async (t) => {
     const fixture = await startFixture();
     t.after(() => fixture.server.close());

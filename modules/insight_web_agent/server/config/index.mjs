@@ -23,6 +23,7 @@ import { presentRunnableAgentServers, resolveAgentServer } from "../services/age
 import { fixedRagPaths } from "../services/rag/runtimePaths.mjs";
 import { initLogger } from "../utils/logger.mjs";
 import { loadCapabilityCenterConfig } from "./capabilityCenterConfig.mjs";
+import { bundledProfilerPython, loadMcpServers, readCapabilityDocument } from "./mcpConfig.mjs";
 import { renderMemoryTuningPrompt } from "./memoryTuningPrompt.mjs";
 import { createSecretCrypto, decryptEnv, migratePersistedSecrets, nativeApiKeyAad } from "../security/secretCrypto.mjs";
 
@@ -174,7 +175,7 @@ const mergeSessionConfig = (sessionConfig, env) => ({
 const sessionConfigPathForRoot = (rootDir) => join(rootDir, "acp-session-conf.json");
 const agentServersConfigPathForRoot = (rootDir) => join(rootDir, AGENT_SERVERS_CONFIG_FILE);
 const nativeConfigPathForRoot = (rootDir) => join(rootDir, NATIVE_CONFIG_FILE);
-const capabilityCenterConfigPathForResource = (resourceDir) => join(resourceDir, CAPABILITY_CENTER_CONFIG_FILE);
+const capabilityCenterConfigPathForRoot = (rootDir) => join(rootDir, CAPABILITY_CENTER_CONFIG_FILE);
 
 const ensureJsonConfig = ({ target, bundled, fallback, label }) => {
     if (existsSync(target)) return target;
@@ -302,18 +303,67 @@ const writeJsonConfig = (path, value) => {
     writeJsonAtomic(path, value);
 };
 
-const createRuntimeConfig = (rootDir, resourceDir, env, startupCapabilities) => {
+const loadCapabilityCenter = (configPath, resourceDir, env) => {
+    const bundledPath = capabilityCenterConfigPathForRoot(resourceDir);
+    const empty = { schemaVersion: 1, capabilities: [], mcpServers: {} };
+    let bundled = empty;
+    if (bundledPath !== configPath && existsSync(bundledPath)) {
+        try {
+            bundled = readCapabilityDocument(bundledPath);
+        } catch {
+            console.warn("Bundled capability-center.json is unreadable.");
+        }
+    }
+    let document;
+    let configuredCapabilities;
+    try {
+        ensureJsonConfig({ target: configPath, bundled: bundledPath, fallback: empty, label: "capability center" });
+        document = readCapabilityDocument(configPath);
+        configuredCapabilities = loadCapabilityCenterConfig({ document, resourceDir, env });
+    } catch {
+        console.warn("Cannot load capability-center.json; using bundled defaults.");
+        document = undefined;
+        try {
+            configuredCapabilities = loadCapabilityCenterConfig({ document: bundled, resourceDir, env });
+        } catch {
+            configuredCapabilities = [];
+            console.warn("Bundled CLI configuration is invalid; using built-in tools only.");
+        }
+    }
+    const { configured: configuredMcpServers, migrated } = loadMcpServers(document?.mcpServers, secretCrypto);
+    if (migrated) {
+        try {
+            writeJsonAtomic(configPath, { ...document, mcpServers: migrated });
+        } catch {
+            console.warn("Could not persist MCP credential migration; check capability-center.json permissions.");
+        }
+    }
+    // A malformed or disabled user override must never activate a different server of the same name.
+    if (!Object.hasOwn(document?.mcpServers ?? {}, "msprof-mcp") && bundled?.mcpServers?.["msprof-mcp"]) {
+        const defaults = loadMcpServers({ "msprof-mcp": bundled.mcpServers["msprof-mcp"] }, secretCrypto);
+        Object.assign(configuredMcpServers, defaults.configured);
+    }
+    const profiler = configuredMcpServers["msprof-mcp"];
+    let builtinMcpServers = [];
+    if (profiler?.command === "${MSINSIGHT_BUNDLED_PYTHON}") {
+        const python = bundledProfilerPython(resourceDir);
+        if (python) {
+            configuredMcpServers["msprof-mcp"] = { ...profiler, command: python };
+            builtinMcpServers = ["msprof-mcp"];
+        } else {
+            delete configuredMcpServers["msprof-mcp"];
+        }
+    }
+    return { configuredCapabilities, configuredMcpServers, builtinMcpServers };
+};
+
+const createRuntimeConfig = (rootDir, resourceDir, env, startupCapabilityCenter) => {
     ensureRuntimeConfigFiles(rootDir, resourceDir);
     const nativeConfigPath = nativeConfigPathForRoot(rootDir);
-    const capabilityCenterConfigPath = capabilityCenterConfigPathForResource(resourceDir);
+    const capabilityCenterConfigPath = capabilityCenterConfigPathForRoot(rootDir);
+    const { configuredCapabilities, configuredMcpServers, builtinMcpServers } = startupCapabilityCenter
+        ?? loadCapabilityCenter(capabilityCenterConfigPath, resourceDir, env);
     const nativeConfig = loadJsonConfig(nativeConfigPath, "native agent config");
-    const configuredCapabilities = startupCapabilities ?? (existsSync(capabilityCenterConfigPath)
-        ? loadCapabilityCenterConfig({
-            configPath: capabilityCenterConfigPath,
-            resourceDir,
-            env,
-        })
-        : []);
     const {
         agentServersConfigPath,
         agentServersConfig,
@@ -385,8 +435,9 @@ const createRuntimeConfig = (rootDir, resourceDir, env, startupCapabilities) => 
         builtinAgentServer,
         builtinAgentConfig: persistedNative,
         nativeConfigPath,
-        capabilityCenterConfigPath,
         configuredCapabilities,
+        configuredMcpServers,
+        builtinMcpServers,
         activeAgentName: agentServer.name,
         agentServer,
         host,
@@ -411,11 +462,11 @@ const createRuntimeConfig = (rootDir, resourceDir, env, startupCapabilities) => 
     };
 };
 
+initLogger({ rootDir, port: normalizePort(cliOptions.port ?? process.env.PORT, 9090) });
 export const config = createRuntimeConfig(rootDir, resourceDir, process.env);
-initLogger({ rootDir: config.rootDir, port: config.port });
 
 export const reloadConfig = (env = process.env) => {
-    const nextConfig = createRuntimeConfig(rootDir, resourceDir, env, config.configuredCapabilities);
+    const nextConfig = createRuntimeConfig(rootDir, resourceDir, env, config);
     Object.keys(config).forEach((key) => delete config[key]);
     Object.assign(config, nextConfig);
     return config;

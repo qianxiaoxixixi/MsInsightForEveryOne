@@ -21,6 +21,7 @@ import { createToolError, isToolDiagnosticId, normalizeToolError } from "../../u
 
 export const createToolRegistry = ({ tools = [] } = {}) => {
     const registry = new Map();
+    const sessionTools = new Map();
 
     const register = (tool) => {
         if (!tool?.name || typeof tool.execute !== "function") throw new Error("invalid tool");
@@ -33,11 +34,23 @@ export const createToolRegistry = ({ tools = [] } = {}) => {
 
     return {
         register,
-        list() {
-            return [...registry.values()].map(({ execute: _execute, ...tool }) => tool);
+        setSessionTools(sessionId, tools) {
+            const scoped = new Map();
+            for (const tool of tools) {
+                if (registry.has(tool.name) || scoped.has(tool.name)) throw new Error("Session tool name conflicts: " + tool.name);
+                scoped.set(tool.name, tool);
+            }
+            sessionTools.set(sessionId, scoped);
         },
-        listOpenAITools() {
-            return [...registry.values()].map((tool) => ({
+        clearSessionTools(sessionId) {
+            sessionTools.delete(sessionId);
+        },
+        list(context = {}) {
+            return [...registry.values(), ...(sessionTools.get(context.sessionId)?.values() ?? [])]
+                .map(({ execute: _execute, ...tool }) => tool);
+        },
+        listOpenAITools(context = {}) {
+            return [...registry.values(), ...(sessionTools.get(context.sessionId)?.values() ?? [])].map((tool) => ({
                 type: "function",
                 function: {
                     name: tool.name,
@@ -47,7 +60,7 @@ export const createToolRegistry = ({ tools = [] } = {}) => {
             }));
         },
         async execute(name, input, context) {
-            const tool = registry.get(String(name ?? ""));
+            const tool = sessionTools.get(context?.sessionId)?.get(String(name ?? "")) ?? registry.get(String(name ?? ""));
             if (!tool) throw createToolError(normalizeToolError({
                 code: "TOOL_NOT_FOUND", message: `tool is unavailable: ${name}`,
             }, { diagnosticId: isToolDiagnosticId(context?.diagnosticId) ? context.diagnosticId : randomUUID(),

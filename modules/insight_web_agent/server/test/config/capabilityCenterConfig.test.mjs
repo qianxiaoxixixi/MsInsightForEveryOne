@@ -117,7 +117,7 @@ test("rejects duplicate capability names and unsupported types", async (t) => {
     );
 });
 
-test("rejects fields outside the minimal CLI schema", async (t) => {
+test("rejects unknown CLI fields and ambiguous command definitions", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "capability-config-fields-"));
     const configPath = join(root, "capability-center.json");
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -127,13 +127,13 @@ test("rejects fields outside the minimal CLI schema", async (t) => {
             type: "cli",
             name: "extra_config",
             executable: "custom-cli",
-            maxConcurrency: 2,
+            unknownConcurrency: 2,
         }],
     });
 
     assert.throws(
         () => loadCapabilityCenterConfig({ configPath, resourceDir: root }),
-        /unknown field 'maxConcurrency'/,
+        /unknown field 'unknownConcurrency'/,
     );
 
     await writeConfig(configPath, {
@@ -149,6 +149,19 @@ test("rejects fields outside the minimal CLI schema", async (t) => {
         () => loadCapabilityCenterConfig({ configPath, resourceDir: root }),
         /cannot configure both executable and command/,
     );
+});
+
+test("loads configurable CLI concurrency and queue length", async t => {
+    const root = await mkdtemp(join(tmpdir(), "capability-concurrency-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const configPath = join(root, "capability-center.json");
+    await writeConfig(configPath, {
+        schemaVersion: 1,
+        capabilities: [{ type: "cli", name: "parallel", executable: process.execPath, maxConcurrency: 2, maxQueueLength: 4 }],
+    });
+    const [definition] = loadCapabilityCenterConfig({ configPath, resourceDir: root });
+    assert.equal(definition.maxConcurrency, 2);
+    assert.equal(definition.maxQueueLength, 4);
 });
 
 test("rejects invalid per-tool timeouts", async (t) => {

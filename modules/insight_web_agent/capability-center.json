@@ -26,5 +26,11 @@
         ]
       }
     }
-  ]
+  ],
+  "mcpServers": {
+    "msprof-mcp": {
+      "command": "${MSINSIGHT_BUNDLED_PYTHON}",
+      "args": ["-I", "-B", "-m", "msprof_mcp.server"]
+    }
+  }
 }

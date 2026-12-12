@@ -23,6 +23,8 @@ import { agentLaunchKey, withAgentIdentity } from "./agentIdentityService.mjs";
 export const ACP_AGENT_CATALOG = [
     {
         id: "opencode",
+        // OpenCode's cold start can take several seconds before ACP initialize responds.
+        initializeTimeoutMs: 15000,
         config: { name: "OpenCode", command: "opencode", args: ["acp"], env: {} },
     },
     {
@@ -59,7 +61,7 @@ export const discoverAgents = async ({
     catalog = ACP_AGENT_CATALOG,
     excludedLaunchKeys = new Set(),
     adapterFactory = createAcpAdapter,
-    timeoutMs = 3000,
+    timeoutMs,
 } = {}) => {
     const discoveryRoot = join(cwd, ".discovery");
     await mkdir(discoveryRoot, { recursive: true });
@@ -76,7 +78,7 @@ export const discoverAgents = async ({
         return probeAgent(candidate, {
             adapterFactory,
             cwd: join(discoveryRoot, candidate.id),
-            timeoutMs,
+            timeoutMs: timeoutMs ?? candidate.initializeTimeoutMs ?? 3000,
         });
     }));
     return {

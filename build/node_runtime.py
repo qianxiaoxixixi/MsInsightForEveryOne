@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -122,7 +123,7 @@ def stage_node_runtime(bundle_dir, cache_dir, *, offline=False, env=None):
     # A fresh server bundle must not silently retain an unrelated runtime.
     if runtime.exists():
         raise ValueError(f'Node.js runtime output already exists: {runtime}')
-    with tempfile.TemporaryDirectory(prefix='.node-runtime-', dir=bundle_dir) as temporary:
+    with tempfile.TemporaryDirectory(prefix='.node-runtime-', dir=bundle_dir) as temporary, ExitStack() as cleanup:
         # The cache may be shared with other builds. Pin this build's bytes in a
         # private copy, verify that copy, and never reopen the cache for extraction.
         private_archive = Path(temporary) / archive.name
@@ -130,7 +131,12 @@ def stage_node_runtime(bundle_dir, cache_dir, *, offline=False, env=None):
         if file_sha256(private_archive) != ARCHIVE_SHA256[target]:
             raise ValueError(f'Bundled Node.js archive failed SHA-256 verification: {archive}')
         staging = Path(temporary) / 'runtime'
+        if os.name == 'nt':
+            # A same-volume rename preserves the directory's Windows ACL. Build
+            # the published files under the bundle's ACL, outside the private copy.
+            staging = Path(temporary + '-publish')
         staging.mkdir()
+        cleanup.callback(shutil.rmtree, staging)
         try:
             extract_runtime(private_archive, staging, target)
         except (tarfile.TarError, zipfile.BadZipFile, KeyError) as error:
@@ -144,4 +150,5 @@ def stage_node_runtime(bundle_dir, cache_dir, *, offline=False, env=None):
         }
         (staging / 'runtime.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
         os.replace(staging, runtime)
+        cleanup.pop_all()
     logging.info('Bundled Node.js %s (%s/%s) at %s', NODE_VERSION, *target, runtime)

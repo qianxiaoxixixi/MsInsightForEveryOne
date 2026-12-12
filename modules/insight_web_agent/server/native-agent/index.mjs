@@ -40,6 +40,7 @@ const { createToolRegistry } = await import("./tools/ToolRegistry.mjs");
 const { createBashTools } = await import("./tools/bashTools.mjs");
 const { createCapabilityTools, loadNativeCapabilityDefinitions } = await import("./tools/capabilityTools.mjs");
 const { createSkillTools } = await import("./tools/skillTools.mjs");
+const { createNativeMcpTools } = await import("./tools/mcpTools.mjs");
 
 
 const createFilesystemPolicyValue = ({ configured, defaults, developmentRoots }) => {
@@ -128,6 +129,12 @@ const modelConfig = process.env.MSINSIGHT_NATIVE_CONFIG_PATH
     : { model: process.env.MSINSIGHT_NATIVE_MODEL };
 const modelCatalog = normalizeModelCatalog(modelConfig);
 const aiRuntime = createRuntime({ aiSdkStoragePath, toolRegistry, notifier, modelCatalog });
+const mcpTools = createNativeMcpTools({
+    sessions, toolRegistry, hostClient,
+    onStatus: (sessionId, servers) => notifier.writeJson({
+        jsonrpc: "2.0", method: "msinsight/mcp_status", params: { sessionId, servers },
+    }),
+});
 const sessionService = createNativeSessionService({
     sessions,
     running,
@@ -138,6 +145,7 @@ const sessionService = createNativeSessionService({
     agentRegistry,
     skillRegistry,
     toolRegistry,
+    mcpTools,
     notifier,
 });
 const acpProtocol = createAcpProtocolServer({
@@ -152,6 +160,7 @@ const acpProtocol = createAcpProtocolServer({
             const session = sessions.get(sessionId);
             if (session) aiRuntime.abortSession(session);
         }
+        return mcpTools.close();
     },
 });
 

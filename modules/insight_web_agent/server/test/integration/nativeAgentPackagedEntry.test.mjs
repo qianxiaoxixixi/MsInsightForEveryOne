@@ -121,6 +121,9 @@ test("packaged native agent loads AI SDK and surfaces Responses API errors", asy
             ...process.env,
             MSINSIGHT_NATIVE_PROVIDER: "openai",
             MSINSIGHT_NATIVE_MODEL: "test-model",
+            MSINSIGHT_NATIVE_CLI_CAPABILITIES: JSON.stringify([
+                { name: "configured_cli", description: "Host startup configuration", timeoutMs: 1000 },
+            ]),
             MSINSIGHT_NATIVE_BASE_URL: `http://127.0.0.1:${port}/v1`,
             MSINSIGHT_NATIVE_API_KEY: "test-key",
             MSINSIGHT_NATIVE_STORE_DIR: storeDir,
@@ -132,10 +135,25 @@ test("packaged native agent loads AI SDK and surfaces Responses API errors", asy
     child.stderr.on("data", (chunk) => { stderr += chunk; });
 
     try {
-        let responsePromise = waitForResponse(child, 1, () => stderr);
+        let responsePromise = waitForResponse(child, 4, () => stderr);
+        writeJsonLine(child, {
+            jsonrpc: "2.0", id: 4, method: "initialize",
+            params: {},
+        });
+        assert.equal((await responsePromise).response.result?.protocolVersion, 1);
+        responsePromise = waitForResponse(child, 1, () => stderr);
         writeJsonLine(child, { jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
         const sessionNew = (await responsePromise).response;
         const sessionId = sessionNew.result.sessionId;
+        const mcpServer = {
+            name: "test",
+            command: process.execPath,
+            args: [join(testDir, "../fixtures/mcpStdioServer.mjs")],
+            env: [{ name: "MCP_FIXTURE_LABEL", value: "sample" }],
+        };
+        responsePromise = waitForResponse(child, 3, () => stderr);
+        writeJsonLine(child, { jsonrpc: "2.0", id: 3, method: "session/load", params: { sessionId, cwd, mcpServers: [mcpServer] } });
+        assert.equal((await responsePromise).response.result?.sessionId, sessionId);
 
         responsePromise = waitForResponse(child, 2, () => stderr);
         writeJsonLine(child, {
@@ -154,11 +172,17 @@ test("packaged native agent loads AI SDK and surfaces Responses API errors", asy
         assert.equal(requests[0].method, "POST");
         assert.equal(requests[0].url, "/v1/responses");
         assert.equal(requests[0].authorization, "Bearer test-key");
-        assert.equal(JSON.parse(requests[0].body).model, "test-model");
+        const requestBody = JSON.parse(requests[0].body);
+        assert.equal(requestBody.model, "test-model");
+        assert.ok(requestBody.tools.some(({ name }) => name.startsWith("mcp_test_where_")));
+        assert.ok(requestBody.tools.some(({ name }) => name === "configured_cli"));
+        const stored = JSON.parse(await readFile(join(storeDir, "sessions", `${sessionId}.jsonl`), "utf8"));
+        assert.equal(Object.hasOwn(stored.session, "mcpServers"), false);
     } finally {
         if (child.exitCode === null) {
-            child.kill();
-            await once(child, "exit");
+            const exited = once(child, "exit");
+            child.stdin.end();
+            await exited;
         }
         modelServer.close();
         await once(modelServer, "close");

@@ -74,6 +74,32 @@ test("CLI capability enforces its concurrency limit", async () => {
     await first;
 });
 
+test("queued CLI cancellation releases only its own place and preserves FIFO execution", async () => {
+    const children = [];
+    const capability = createCliCapability({
+        name: "queued", executable: process.execPath, maxQueueLength: 2,
+        spawnProcess: () => {
+            const child = createChild();
+            children.push(child);
+            return child;
+        },
+    });
+    const first = capability.execute({ args: ["a"] }, {});
+    const controller = new AbortController();
+    const cancelled = capability.execute({ args: ["b"] }, { signal: controller.signal });
+    const third = capability.execute({ args: ["c"] }, {});
+    controller.abort();
+    await assert.rejects(cancelled, { code: "CLI_CANCELLED" });
+    assert.equal(children.length, 1);
+    children[0].emit("close", 0, null);
+    await first;
+    await Promise.resolve();
+    assert.equal(children.length, 2);
+    children[1].stdout.end("third");
+    children[1].emit("close", 0, null);
+    assert.equal((await third).stdout, "third");
+});
+
 test("CLI capability rejects malformed input and non-zero exits", async () => {
     const spawnProcess = () => {
         const child = createChild();

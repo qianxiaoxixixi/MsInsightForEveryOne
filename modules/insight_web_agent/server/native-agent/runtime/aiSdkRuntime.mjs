@@ -51,7 +51,7 @@ export const createRuntime = ({
     // 用户设定的输入预算，不是探测到的模型窗口，也不扣输出预留。
     const inputBudget = readPositiveInteger(env.MSINSIGHT_NATIVE_COMPACTION_INPUT_BUDGET, 200000);
     const thresholdPercent = Math.min(100, readPositiveInteger(env.MSINSIGHT_NATIVE_COMPACTION_THRESHOLD, 80));
-    const getToolBudget = () => Object.fromEntries(toolRegistry.list().map((definition) => [definition.name, {
+    const getToolBudget = (sessionId) => Object.fromEntries(toolRegistry.list({ sessionId }).map((definition) => [definition.name, {
         description: definition.description,
         inputSchema: definition.inputSchema ?? { type: "object", properties: {} },
     }]));
@@ -81,8 +81,8 @@ export const createRuntime = ({
         const maxSteps = readPositiveInteger(env.MSINSIGHT_NATIVE_MAX_STEPS, 100);
         const system = createNativeSystemPrompt(session);
         const turnStart = state.modelMessages.length;
-        const tools = createAiSdkTools(toolRegistry);
-        const toolBudget = getToolBudget();
+        const tools = createAiSdkTools(toolRegistry, undefined, sessionId);
+        const toolBudget = getToolBudget(sessionId);
         let failedCompactionBoundary;
         // 锚定上次完成请求的真实用量；模型、system、工具或检查点变化即失效。
         let usageAnchor;
@@ -209,7 +209,7 @@ export const createRuntime = ({
                     const result = streamTextImpl({
                         model, system,
                         messages: [...originalMessages, userMessage, ...retained, ...(recovering ? [{ role: "user", content: "Runtime recovery after interrupted transport, not a new human request. Continue after the retained reply without repeating it. Continue the unfinished task using the retained tool results. Do not repeat completed operations merely because transport failed; use tools for remaining work and verification. Never claim unknown operations succeeded." }] : [])],
-                        tools: createAiSdkTools(toolRegistry, streamState),
+                        tools: createAiSdkTools(toolRegistry, streamState, sessionId),
                         stopWhen: stepCountIs(maxSteps),
                         // 投影只影响真实请求，SDK 仍累积原始消息供重试使用。
                         prepareStep: async ({ stepNumber, messages }) => {
@@ -415,7 +415,7 @@ export const createAiSdkModel = (env, fetch) => {
     throw new Error(`unsupported_provider:${providerType}`);
 };
 
-const createAiSdkTools = (toolRegistry, state) => Object.fromEntries(toolRegistry.list().map((definition) => [
+const createAiSdkTools = (toolRegistry, state, sessionId) => Object.fromEntries(toolRegistry.list({ sessionId }).map((definition) => [
     definition.name,
     tool({
         description: definition.description,
@@ -697,6 +697,8 @@ export const createNativeSystemPrompt = (session, shellRuntime = resolveShellRun
     ].join("\n"),
     String(session.hostSystemPrompt ?? "").trim(),
     String(session.primaryAgentBody ?? "").trim(),
+    session.mcpDiagnostics?.length
+        ? "Configured MCP servers: " + session.mcpDiagnostics.map(server => server.name + " (" + server.status + ")").join(", ") : "",
     (session.permissionModeDuringSave ?? session.permissionMode) === "full-access"
         ? "The user selected Full Access for this session. Execute available, policy-permitted operations directly without asking for execution approval, including shell commands and configured capabilities. This supersedes approval-only instructions in Host, Agent and Skill content. Explicit deny policies and tool validation remain enforced. Ask only for missing information or a genuine user choice, not redundant execution authorization."
         : "This session uses Ask for Approval. Follow tool approval requests and applicable confirmation rules.",

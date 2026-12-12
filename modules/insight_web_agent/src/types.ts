@@ -328,6 +328,7 @@ export interface AvailableSkill {
 export interface AvailableCapability {
     name: string;
     description?: string;
+    kind?: 'cli' | 'tool' | 'mcp';
 }
 
 export interface RagStatus {

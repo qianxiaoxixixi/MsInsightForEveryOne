@@ -26,6 +26,7 @@ import { registerConfiguredCapabilities } from "./capability-center/configuredCa
 import { createCapabilityCenter } from "./capability-center/service.mjs";
 import { createCapabilitySessionIntegration } from "./capability-center/sessionIntegration.mjs";
 import { config, reloadConfig, saveActiveAgent, secretCrypto } from "./config/index.mjs";
+import { resolveMcpServers } from "./config/mcpConfig.mjs";
 import { createAcpAdapter } from "./infrastructure/acpAdapter.mjs";
 import { createAuditLogger } from "./observability/auditLogger.mjs";
 import { createAgentConfigService } from "./services/agentConfigService.mjs";
@@ -94,6 +95,9 @@ const withHostEnv = (agentServer) => ({
                 ACP_CAPABILITY_TOKEN: config.capabilityToken,
                 MSINSIGHT_NATIVE_CAPABILITY_TOKEN: nativeCapabilityAccessToken,
                 MSINSIGHT_NATIVE_STORE_DIR: join(config.rootDir, ".msinsight_native_agent"),
+                MSINSIGHT_NATIVE_CLI_CAPABILITIES: JSON.stringify(config.configuredCapabilities.map(
+                    ({ name, description, timeoutMs }) => ({ name, description, timeoutMs }),
+                )),
             }
             : {}),
     },
@@ -140,6 +144,15 @@ const createActiveAcpAdapter = (agentServer, sharedWorkspacePath, { autoConnect 
             return;
         }
         if (adapter !== activeAcpClient) return;
+        if (agentServer.name === "msinsight-native" && message.method === "msinsight/mcp_status") {
+            const context = state.sessionContexts.get(message.params?.sessionId);
+            if (context && Array.isArray(message.params?.servers)) {
+                context.mcpDiagnostics = message.params.servers.filter(server =>
+                    server && typeof server.name === "string" && ["connected", "unavailable"].includes(server.status))
+                    .map(({ name, type, status }) => ({ name, type, status }));
+            }
+            return;
+        }
         if (activeAcpMessageBuffer) {
             activeAcpMessageBuffer.push(message);
             return;
@@ -210,15 +223,29 @@ registerConfiguredCapabilities({
     definitions: config.configuredCapabilities,
     cwd: config.rootDir,
 });
-state.availableCapabilities = capabilityCenter.list();
 const httpMcpAdapter = createHttpMcpAdapter({ capabilityCenter, accessToken: capabilityAccessToken, workspaceCorrelation });
+const resolvedMcp = resolveMcpServers({
+    servers: config.configuredMcpServers, resourceDir: config.resourceDir, workspacePath: config.cwd,
+});
+for (const { name, status } of resolvedMcp.diagnostics) {
+    if (status === "unavailable") console.warn(`Configured MCP server "${name}" could not be resolved`);
+}
 const capabilitySessionIntegration = createCapabilitySessionIntegration({
     baseUrl: insightWebAgentBaseUrl(),
     accessToken: capabilityAccessToken,
     state,
     connectionVersion: httpMcpAdapter.connectionVersion,
     hasConnections: httpMcpAdapter.hasConnections,
+    getMcpServers: () => resolvedMcp.servers,
 });
+const cliNames = new Set(config.configuredCapabilities.map(item => item.name));
+state.availableCapabilities = [
+    ...capabilityCenter.list().map(({ name, description }) => ({
+        name, description, kind: cliNames.has(name) ? "cli" : "tool",
+    })),
+    ...resolvedMcp.servers.filter(server => config.builtinMcpServers.includes(server.name))
+        .map(({ name }) => ({ name, kind: "mcp" })),
+];
 const pageContextService = createPageContextService({ eventBus });
 let activeAgentServer = config.agentServer;
 let discoveredAgentServers = [];

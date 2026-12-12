@@ -40,7 +40,7 @@ msinsight-native
         └──────────────→ Capability Center
 ```
 
-外部 Agent 通过 HTTP MCP 调用能力；`msinsight-native` 启动时直接读取同一份 `capability-center.json` 生成代理 Tool，再通过独立 Token 保护的内部 API 调用同一个执行核心。配置型能力在 Native 侧执行前强制经过 ACP 用户授权。
+外部 Agent 通过 HTTP MCP 调用能力。`msinsight-native` 使用 Host 下发的 CLI 定义生成代理 Tool，再通过独立 Token 保护的内部 API 调用同一个执行核心。配置型能力在 Native 侧执行前强制经过 ACP 用户授权。
 
 ## 3. 核心组件
 
@@ -216,7 +216,7 @@ Session C ─┘
 }
 ```
 
-`command` 将可执行文件与固定前置参数原子绑定，候选按顺序解析：带路径的相对值以产品 `resourceDir` 为基准；裸命令名从 Host 的 PATH 查找。调用参数追加到 `argsPrefix` 后，统一由 `createCliCapability` 以 `shell:false` 执行。旧的 `executable` 字符串或候选列表仍受支持，并等价于空 `argsPrefix`。每个 CLI 可单独设置 `timeout`（毫秒，1000～3600000），未设置时默认 120000；调用中的 `input.timeoutMs` 可覆盖该默认值。Native Agent 的内部请求超时随实际 CLI 超时调整并留出 5 秒传输余量。输出上限和并发限制使用 Host 内部安全默认值。配置仅在 Host 启动时加载，修改后需重启。
+`command` 将可执行文件与固定前置参数原子绑定，候选按顺序解析：带路径的相对值以产品 `resourceDir` 为基准；裸命令名从 Host 的 PATH 查找。调用参数追加到 `argsPrefix` 后，统一由 `createCliCapability` 以 `shell:false` 执行。旧的 `executable` 字符串或候选列表仍受支持，并等价于空 `argsPrefix`。每个 CLI 可单独设置 `timeout`（毫秒，1000～3600000），未设置时默认 120000；调用中的 `input.timeoutMs` 可覆盖该默认值。Native Agent 的内部请求超时随实际 CLI 超时调整并留出 5 秒传输余量。每个 CLI 的 `maxConcurrency` 默认为 1，`maxQueueLength` 默认为 16。等待时间计入调用超时，队列已满时返回 `CLI_BUSY`。配置仅在 Host 启动时加载，修改后需重启。
 
 新增 CLI 只需增加配置项；无需修改 Host 组合代码。新增能力仍需明确副作用、审批要求和是否适合全局作用域。
 
@@ -237,3 +237,39 @@ Session C ─┘
 | Native Internal API | `server/controllers/capabilityController.mjs` |
 | Native Tool Adapter | `server/native-agent/tools/capabilityTools.mjs` |
 | 前端命令 Broker | `server/services/frontendCommandService.mjs` |
+
+## 能力中心的只读列表
+
+Insight Bot 的**能力中心**按实现来源展示 MSInsight 内置工具、CLI 工具和内置 MCP 服务。Host 通过会话状态提供列表，启动命令、环境变量和请求头留在后端。
+
+`msinsight` 通过前端命令服务查询和操作当前页面，`rag_retrieve` 按查询检索知识库，`publish_report` 创建报告或按版本更新报告。三者都由 Host 注册。Native Agent 通过内部接口调用，OpenCode 等外部 Agent 通过 `msinsight-capabilities` HTTP MCP 适配器调用。适配器也会暴露已注册的 CLI 工具，例如 `pt_snap`。
+
+Windows x64 和 macOS 15 及以上的桌面构建通过 `server/build/requirements.txt` 将 `msprof-mcp` 的 wheel 及依赖安装到产品 Python。离线构建需在预置解释器中准备好相同依赖。Host 从 `capability-center.json` 加载 `msprof-mcp`，按产品目录定位解释器，以 `-I -B -m msprof_mcp.server` 启动 stdio 服务。已有配置文件缺少该条目时，Host 读取产品默认值，保留用户已配置的同名服务和禁用状态。
+
+Native Agent 在发送请求给模型前发现当前会话的 MCP 工具，并按照该会话的权限模式执行调用。外部 ACP Agent 接收它声明支持的 HTTP 或 SSE 配置，以及 stdio 配置。
+
+## 配置 MCP Server
+
+首次启动时，Host 在应用数据目录中创建 `capability-center.json`。内置的 `msprof-mcp` 随支持的平台包提供，无需手动添加。要接入其他服务，请编辑应用数据目录中的文件，保存后退出并重新启动 Insight。
+
+| 启动方式 | 配置文件位置 |
+| --- | --- |
+| Windows，程序与用户主目录位于同一盘符 | `%USERPROFILE%\.mindstudio_insight\capability-center.json` |
+| Windows，程序与用户主目录位于不同盘符 | `MindStudio-Insight.exe` 所在目录下的 `.mindstudio_insight\capability-center.json` |
+| macOS 或 Linux 桌面版 | `~/.mindstudio_insight/capability-center.json` |
+| 单独启动 Agent Host | `--path` 指定的目录下的 `capability-center.json`，省略时依次使用 `ACP_ROOT` 和默认应用目录 |
+
+例如，假设已有 Streamable HTTP 服务监听 `127.0.0.1:8080/mcp`，将下面的 `local-profiler` 条目加入顶层 `mcpServers` 对象。保留已有的 `schemaVersion`、`capabilities` 和其他服务。每个服务名直接放在 `mcpServers` 下。
+
+```json
+{
+  "mcpServers": {
+    "local-profiler": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+```
+
+stdio 服务使用 `command` 和可选的 `args`、`env`。SSE 服务使用 `"type": "sse"` 和 `url`。在服务条目中设置 `"enabled": false` 并重启可以停用该服务。文件无法解析时，Host 使用随包默认配置。单个 MCP 服务校验或凭据解密失败时，Host 跳过该条目，在应用数据目录的 `insight_web_agent_*.log` 中按配置顺序记录条目序号和失败类别。

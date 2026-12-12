@@ -41,6 +41,7 @@ export const createCliCapability = ({
     maxTimeoutMs = MAX_CLI_TIMEOUT_MS,
     maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
     maxConcurrency = 1,
+    maxQueueLength = 0,
     envKeys = defaultEnvironmentKeys(),
     extraEnv = {},
 } = {}) => {
@@ -54,7 +55,31 @@ export const createCliCapability = ({
     if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
         throw capabilityError("CAPABILITY_INVALID", `CLI capability '${definition.name}' requires a positive maxConcurrency.`);
     }
+    if (!Number.isSafeInteger(maxQueueLength) || maxQueueLength < 0) throw capabilityError("CAPABILITY_INVALID", "CLI queue length must be a non-negative integer.");
     let active = 0;
+    const waiting = [];
+
+    const acquire = (signal, timeoutMs) => new Promise((resolveSlot, rejectSlot) => {
+        const entry = {
+            resolve: () => { cleanup(); resolveSlot(); },
+        };
+        const remove = (error) => {
+            const index = waiting.indexOf(entry);
+            if (index < 0) return;
+            waiting.splice(index, 1);
+            cleanup();
+            rejectSlot(error);
+        };
+        const abort = () => remove(capabilityError("CLI_CANCELLED", "Queued CLI invocation was cancelled."));
+        const timer = setTimeout(() => remove(capabilityError("CLI_TIMEOUT", "CLI invocation timed out while waiting for a slot.", true)), timeoutMs);
+        const cleanup = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+        };
+        waiting.push(entry);
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) abort();
+    });
 
     return {
         ...definition,
@@ -62,6 +87,8 @@ export const createCliCapability = ({
             validateCliInput(input, maxTimeoutMs);
         },
         async execute(input, context) {
+            let executionTimeoutMs = input.timeoutMs ?? defaultTimeoutMs;
+            const deadline = Date.now() + executionTimeoutMs;
             const errorContext = {
                 diagnosticId: isToolDiagnosticId(context.diagnosticId) ? context.diagnosticId : randomUUID(),
                 toolName: definition.name, source: "cli", stage: "execute",
@@ -72,12 +99,20 @@ export const createCliCapability = ({
                     ...errorContext, stage: "dispatch", outcome: "not_started", retryAdvice: "do_not_retry",
                 });
             }
-            if (active >= maxConcurrency) {
+            if (active >= maxConcurrency && waiting.length >= maxQueueLength) {
                 throw cliFailure(capabilityError("CLI_BUSY", `CLI capability '${definition.name}' reached its concurrency limit.`, true), {
                     ...errorContext, outcome: "not_started", retryAdvice: "retry_after_ready",
                 });
             }
-            active += 1;
+            if (active >= maxConcurrency) {
+                try {
+                    await acquire(context.signal, deadline - Date.now());
+                    executionTimeoutMs = Math.max(1, deadline - Date.now());
+                }
+                catch (error) {
+                    throw cliFailure(error, { ...errorContext, stage: "dispatch", outcome: "not_started", retryAdvice: "retry_after_ready" });
+                }
+            } else active += 1;
             try {
                 let result;
                 try {
@@ -87,7 +122,7 @@ export const createCliCapability = ({
                         cwd,
                         env: createCliEnvironment(env, envKeys, extraEnv),
                         signal: context.signal,
-                        timeoutMs: input.timeoutMs ?? defaultTimeoutMs,
+                        timeoutMs: executionTimeoutMs,
                         maxOutputBytes,
                         spawnProcess,
                     });
@@ -103,7 +138,9 @@ export const createCliCapability = ({
                 }
                 return result;
             } finally {
-                active -= 1;
+                const next = waiting.shift();
+                if (next) next.resolve();
+                else active -= 1;
             }
         },
     };

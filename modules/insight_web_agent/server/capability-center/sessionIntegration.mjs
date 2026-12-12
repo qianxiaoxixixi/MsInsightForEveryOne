@@ -24,11 +24,12 @@ import { CAPABILITY_MCP_NAME, CAPABILITY_MCP_PATH } from "./definitions.mjs";
  * OpenCode 当前把 ACP 注入的 MCP Client 保存为目录级全局连接，同名重复注册会关闭旧连接，
  * 因此同一 OpenCode 进程只在首次成功建立 MCP 连接时注入，后续 Session 复用该连接。
  */
-export const createCapabilitySessionIntegration = ({ baseUrl, accessToken, state, connectionVersion = () => 0, hasConnections = () => false, enabledForAgent } = {}) => {
+export const createCapabilitySessionIntegration = ({ baseUrl, accessToken, state, connectionVersion = () => 0, hasConnections = () => false, enabledForAgent, getMcpServers = () => [] } = {}) => {
     // 这三个状态只服务 OpenCode 重复注册兼容，不代表 Capability Center 是 Session-scoped。
     let openCodeInjected = false;
     let injectionQueue = Promise.resolve();
     let generation = 0;
+    const deliveries = new Map();
 
     // Native Agent 已通过直接 Adapter 接入，外部 Agent 只有声明 HTTP MCP capability 才能注入。
     const isEnabled = () => Boolean(state.agentCapabilities?.mcp?.http)
@@ -42,29 +43,36 @@ export const createCapabilitySessionIntegration = ({ baseUrl, accessToken, state
     }];
 
     const withMcpServers = async (operation) => {
-        if (!isEnabled()) return operation([]);
-        if (!isOpenCode()) return operation(mcpServers());
-        // 标记与真实连接双重确认：连接丢失后，下一个 ACP Session 必须重新注入。
-        if (openCodeInjected && hasConnections()) return operation([]);
-        openCodeInjected = false;
+        const currentGeneration = generation;
+        const supported = state.agentCapabilities?.mcp ?? {};
+        const users = getMcpServers().filter(server => !server.type || server.type === "stdio" || supported[server.type] === true);
+        const own = isEnabled() ? mcpServers() : [];
+        const servers = [...own, ...users];
+        const dispatch = async list => {
+            const result = await operation(list);
+            if (generation === currentGeneration) {
+                for (const server of list) {
+                    deliveries.set(server.name, { name: server.name, type: server.type ?? "stdio", sessionId: result?.sessionId });
+                }
+            }
+            return result;
+        };
+        if (!isOpenCode() || !servers.length) return dispatch(servers);
+        const canReuse = () => openCodeInjected && (!own.length || hasConnections());
+        if (canReuse()) return operation([]);
 
         // OpenCode 按目录和名称保存 ACP 注入的 MCP Client，重复注册同名 Server 会替换并关闭旧连接。
         const previous = injectionQueue;
         let release;
         injectionQueue = new Promise((resolve) => { release = resolve; });
         await previous;
-        if (openCodeInjected) {
-            release();
-            return operation([]);
-        }
-        // 仅当 MCP initialize 确实完成才记为已注入；ACP session 创建成功并不代表 MCP 连接成功。
-        const currentGeneration = generation;
-        const previousConnectionVersion = connectionVersion();
         try {
-            const result = await operation(mcpServers());
-            if (currentGeneration === generation && connectionVersion() > previousConnectionVersion) {
-                openCodeInjected = true;
-            }
+            if (generation !== currentGeneration) throw new Error("Agent changed while MCP configuration was being prepared");
+            if (canReuse()) return operation([]);
+            openCodeInjected = false;
+            const before = connectionVersion();
+            const result = await dispatch(servers);
+            if (generation === currentGeneration && (!own.length || connectionVersion() > before)) openCodeInjected = true;
             return result;
         } finally {
             release();
@@ -74,8 +82,14 @@ export const createCapabilitySessionIntegration = ({ baseUrl, accessToken, state
     // Agent 进程切换或 transport 异常后，下一进程必须重新接收 MCP 配置。
     const reset = () => {
         generation += 1;
+        deliveries.clear();
         openCodeInjected = false;
     };
 
-    return { reset, withMcpServers };
+    return {
+        reset, withMcpServers,
+        statuses: () => [...deliveries.values()].map(server => ({
+            ...server, status: server.name === CAPABILITY_MCP_NAME && hasConnections() ? "connected" : "sent",
+        })),
+    };
 };

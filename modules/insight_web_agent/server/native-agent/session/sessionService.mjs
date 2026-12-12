@@ -31,9 +31,9 @@ export const createNativeSessionService = (context) => ({
 /** 功能：将 ACP 方法名路由到初始化、会话管理、提示、取消或配置处理函数。 */
 const handleRequest = async (context, method, params) => {
     if (method === "initialize") return createInitializeResult(context);
-    if (method === "session/new") return createSession(context);
+    if (method === "session/new") return createSession(context, params);
     if (method === "session/list") return listSessions(context);
-    if (method === "session/load" || method === "session/resume") return loadSession(context, params.sessionId);
+    if (method === "session/load" || method === "session/resume") return loadSession(context, params);
     if (method === "_msinsight/session/export") return exportSession(context, params.sessionId);
     if (method === "session/delete") return deleteSession(context, params.sessionId);
     if (method === "session/prompt") return runPrompt(context, params);
@@ -50,6 +50,7 @@ const createInitializeResult = ({ agentRegistry, skillRegistry }) => ({
     agentInfo: { name: "msinsight-native", version: "0.1.0" },
     agentCapabilities: {
         loadSession: true,
+        mcpCapabilities: { http: true, sse: true },
         sessionCapabilities: { list: {}, delete: {}, resume: {} },
     },
     _meta: {
@@ -66,13 +67,15 @@ const latestPermissionSelection = (sessions) => [...sessions.values()]
     .reduce((latest, session) => !latest || session.permissionModeUpdatedAt > latest.permissionModeUpdatedAt ? session : latest, undefined);
 
 /** 功能：创建 ACP 会话，初始化文件系统根目录并持久化会话元数据。 */
-const createSession = async ({ sessions, sessionStore, filesystem, agentRegistry, modelCatalog }) => {
+const createSession = async ({ sessions, sessionStore, filesystem, agentRegistry, modelCatalog }, params = {}) => {
     const sessionId = randomUUID();
     const now = Date.now();
     const filesystemRoots = filesystem.createSessionFilesystemRoots();
     const primaryAgent = agentRegistry.getPrimary("general");
     sessions.set(sessionId, {
         sessionId,
+        mcpServers: params.mcpServers ?? [],
+        mcpCwd: params.cwd ?? process.cwd(),
         title: "New session",
         modelId: modelCatalog.defaultModelId,
         messages: [],
@@ -105,13 +108,16 @@ const listSessions = ({ sessions, agentRegistry }) => ({
 });
 
 /** 功能：恢复指定 AI runtime 会话并向前端回放对应 ACP 历史。 */
-const loadSession = async (context, sessionId) => {
+const loadSession = async (context, { sessionId, mcpServers, cwd }) => {
     const session = ensureSession(context, sessionId);
     if (session.modelChangePending) throw new Error("Session model cannot be changed or loaded while selection is being saved");
     resolveSessionModel(context.modelCatalog, session);
     resolveSessionPrimaryAgent(context, session);
     await context.aiRuntime.restoreSession(session);
     await context.sessionStore.save();
+    // The host supplies current connection settings on load and resume. Keep credentials in memory.
+    if (mcpServers !== undefined) session.mcpServers = mcpServers;
+    if (cwd !== undefined) session.mcpCwd = cwd;
     replaySessionHistory(context, session);
     return { sessionId: session.sessionId, configOptions: createConfigOptions(context.agentRegistry, session, context.modelCatalog) };
 };
@@ -130,7 +136,7 @@ const exportSession = async (context, sessionId) => {
 };
 
 /** 功能：删除指定 ACP 会话及其关联的 AI runtime 持久化上下文。 */
-const deleteSession = async ({ sessions, running, aiRuntime, sessionStore }, sessionId) => {
+const deleteSession = async ({ sessions, running, aiRuntime, sessionStore, mcpTools }, sessionId) => {
     const id = String(sessionId ?? "").trim();
     const session = sessions.get(id);
     if (!session) return {};
@@ -138,6 +144,7 @@ const deleteSession = async ({ sessions, running, aiRuntime, sessionStore }, ses
     activePrompt?.controller.abort();
     aiRuntime.abortSession(session);
     await activePrompt?.completion;
+    await mcpTools?.closeSession(id);
     await aiRuntime.deleteSession(session);
     sessions.delete(id);
     await sessionStore.save();
@@ -180,6 +187,7 @@ const runPrompt = async (context, { sessionId, prompt }) => {
         if (controller.signal.aborted) return { stopReason: "cancelled" };
         const { userText, visibleUserText, pageObservation } = await prepareUserPrompt(context, session, prompt);
         try {
+            await context.mcpTools?.prepare(session, { signal: controller.signal });
             const result = await context.aiRuntime.runPrompt({ session, sessionId: id, userText, visibleUserText, pageObservation, controller });
             if (!result.ok && !controller.signal.aborted) throw new Error(result.reason);
         } catch (error) {

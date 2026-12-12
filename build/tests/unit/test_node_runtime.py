@@ -162,6 +162,34 @@ def test_shared_cache_changes_cannot_publish_unverified_bytes(tmp_path, monkeypa
         assert not list(bundle.iterdir())
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='Windows preserves the source ACL on rename')
+def test_windows_runtime_is_published_from_a_sibling_with_the_bundle_acl(tmp_path, monkeypatch):
+    target = ('win32', 'x64')
+    archive = make_archive(tmp_path, target)
+    monkeypatch.setitem(runtime.ARCHIVE_SHA256, target, runtime.file_sha256(archive))
+    bundle = tmp_path / 'bundle'
+    bundle.mkdir()
+    replace = os.replace
+    published_from = []
+
+    def record_publish(source, destination):
+        if destination == bundle / 'runtime':
+            published_from.append(source.parent)
+        return replace(source, destination)
+
+    monkeypatch.setattr(runtime.os, 'replace', record_publish)
+    runtime.stage_node_runtime(
+        bundle,
+        tmp_path,
+        offline=True,
+        env={
+            'MSINSIGHT_RAG_TARGET_PLATFORM': target[0],
+            'MSINSIGHT_RAG_TARGET_ARCH': target[1],
+        },
+    )
+    assert published_from == [bundle]
+
+
 def test_offline_missing_archive_fails_without_network(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime.urllib.request, 'urlopen', lambda *_args, **_kwargs: pytest.fail('network'))
     with pytest.raises(FileNotFoundError, match='Offline build requires'):

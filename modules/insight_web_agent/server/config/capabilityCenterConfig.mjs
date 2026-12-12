@@ -19,12 +19,12 @@ import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { extname, isAbsolute, resolve } from "node:path";
 import { DEFAULT_CLI_TIMEOUT_MS, MAX_CLI_TIMEOUT_MS } from "../capability-center/cliCapability.mjs";
 
-export const loadCapabilityCenterConfig = ({ configPath, resourceDir, env = process.env, platform = process.platform }) => {
-    const config = readConfig(configPath);
+export const loadCapabilityCenterConfig = ({ configPath, resourceDir, env = process.env, platform = process.platform, document }) => {
+    const config = document ?? readConfig(configPath);
     if (!config || typeof config !== "object" || Array.isArray(config)) {
         throw new Error("Capability center config must be an object.");
     }
-    const unknownRootField = Object.keys(config).find((field) => !["schemaVersion", "capabilities"].includes(field));
+    const unknownRootField = Object.keys(config).find((field) => !["schemaVersion", "capabilities", "mcpServers"].includes(field));
     if (unknownRootField) throw new Error(`Capability center config has unknown field '${unknownRootField}'.`);
     if (config.schemaVersion !== 1) throw new Error(`Unsupported capability center schemaVersion '${config.schemaVersion}'.`);
     if (!Array.isArray(config.capabilities)) throw new Error("Capability center capabilities must be an array.");
@@ -53,7 +53,7 @@ const normalizeCapability = (entry, index, context) => {
         throw new Error(`Capability at index ${index} must be an object.`);
     }
     if (entry.type !== "cli") throw new Error(`Capability at index ${index} has unsupported type '${entry.type}'.`);
-    const supportedFields = new Set(["type", "name", "description", "executable", "command", "timeout"]);
+    const supportedFields = new Set(["type", "name", "description", "executable", "command", "timeout", "maxConcurrency", "maxQueueLength"]);
     const unknownField = Object.keys(entry).find((field) => !supportedFields.has(field));
     if (unknownField) throw new Error(`CLI capability at index ${index} has unknown field '${unknownField}'.`);
     if (typeof entry.name !== "string" || !entry.name.trim()) {
@@ -63,6 +63,11 @@ const normalizeCapability = (entry, index, context) => {
         throw new Error(`CLI capability '${entry.name}' requires description to be a string.`);
     }
     const name = entry.name.trim();
+    for (const field of ["maxConcurrency", "maxQueueLength"]) {
+        if (entry[field] !== undefined && (!Number.isSafeInteger(entry[field]) || entry[field] < (field === "maxConcurrency" ? 1 : 0))) {
+            throw new Error("CLI " + field + " must be a valid non-negative integer" + (field === "maxConcurrency" ? " greater than zero." : "."));
+        }
+    }
     const timeoutMs = entry.timeout === undefined ? DEFAULT_CLI_TIMEOUT_MS : entry.timeout;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > MAX_CLI_TIMEOUT_MS) {
         throw new Error(`CLI capability '${name}' timeout must be an integer between 1000 and ${MAX_CLI_TIMEOUT_MS} milliseconds.`);
@@ -83,6 +88,8 @@ const normalizeCapability = (entry, index, context) => {
         executable: command?.executable,
         argsPrefix: command?.argsPrefix ?? [],
         timeoutMs,
+        ...(entry.maxConcurrency === undefined ? {} : { maxConcurrency: entry.maxConcurrency }),
+        ...(entry.maxQueueLength === undefined ? {} : { maxQueueLength: entry.maxQueueLength }),
     };
 };
 
@@ -132,12 +139,12 @@ const selectPlatformValue = (configured, platform, label) => {
     return configured[platform] ?? configured.default;
 };
 
-const resolveFirstCommand = (candidates, context) => {
+export const resolveFirstCommand = (candidates, context) => {
     for (const candidate of candidates) {
         // 配置中的路径相对产品资源目录解析；裸命令名仅用于从当前进程 PATH 查找实际绝对路径。
         const resolved = isPathCandidate(candidate.executable)
             ? resolvePathCandidate(candidate.executable, context.resourceDir, context.platform)
-            : resolvePathCommand(candidate.executable, context.env, context.platform);
+            : resolvePathCommand(candidate.executable, context.env, context.platform, context.allowShellScripts);
         if (resolved) return { executable: resolved, argsPrefix: candidate.argsPrefix };
     }
     return undefined;
@@ -152,12 +159,12 @@ const resolvePathCandidate = (candidate, resourceDir, platform) => {
     return isExecutable(executable, platform) ? executable : undefined;
 };
 
-const resolvePathCommand = (command, env, platform) => {
+const resolvePathCommand = (command, env, platform, allowShellScripts = false) => {
     const pathValue = platform === "win32" ? env.PATH ?? env.Path : env.PATH;
     if (!pathValue) return undefined;
     const extensions = platform === "win32" && !extname(command)
         ? String(env.PATHEXT ?? ".COM;.EXE").split(";")
-            .filter((extension) => [".COM", ".EXE"].includes(extension.toUpperCase()))
+            .filter((extension) => (allowShellScripts ? [".COM", ".EXE", ".CMD", ".BAT"] : [".COM", ".EXE"]).includes(extension.toUpperCase()))
         : [""];
     const pathDelimiter = platform === "win32" ? ";" : ":";
     for (const directory of String(pathValue).split(pathDelimiter).filter(Boolean)) {

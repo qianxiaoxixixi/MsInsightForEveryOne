@@ -13,3 +13,6 @@ colorama==0.4.6
 tqdm==4.67.3
 pt-snap-cli==0.4.1
 msprof_analyze==26.2.0a1
+# msprof-mcp ships binary wheels for Windows x64 and macOS 15+ (Darwin 24+).
+msprof-mcp==0.1.8 ; (sys_platform == "win32" and platform_machine == "AMD64") or (sys_platform == "darwin" and platform_release >= "24.0")
+mcp==1.28.1 ; (sys_platform == "win32" and platform_machine == "AMD64") or (sys_platform == "darwin" and platform_release >= "24.0")

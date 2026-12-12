@@ -39,8 +39,10 @@ export const loadNativeCapabilityDefinitions = ({ resourceDir, env = process.env
         { ...PUBLISH_REPORT_CAPABILITY, requiresApproval: false },
     ];
     const configPath = join(resourceDir, "capability-center.json");
-    if (!existsSync(configPath)) return definitions;
-    const configured = loadCapabilityCenterConfig({ configPath, resourceDir, env });
+    if (!existsSync(configPath) && !env.MSINSIGHT_NATIVE_CLI_CAPABILITIES) return definitions;
+    const configured = env.MSINSIGHT_NATIVE_CLI_CAPABILITIES
+        ? JSON.parse(env.MSINSIGHT_NATIVE_CLI_CAPABILITIES)
+        : loadCapabilityCenterConfig({ configPath, resourceDir, env });
     return [
         ...definitions,
         ...configured.map(({ name, description, timeoutMs }) => ({
@@ -107,7 +109,7 @@ export const createCapabilityTools = ({
     },
 }));
 
-const authorizeCapability = async ({ definition, input, session, signal, hostClient }) => {
+export const authorizeCapability = async ({ definition, input, session, signal, hostClient }) => {
     if ((session.permissionModeDuringSave ?? session.permissionMode) === "full-access" || session[SESSION_APPROVALS]?.has(definition.name)) return;
     const result = await hostClient.request("session/request_permission", {
         sessionId: session.sessionId,

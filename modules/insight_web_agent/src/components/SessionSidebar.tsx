@@ -18,7 +18,7 @@
 import styled from '@emotion/styled';
 import { CheckCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
 import React, { useEffect, useRef, useState } from 'react';
-import { Dropdown, Tooltip } from '@insight/lib/components';
+import { Dropdown } from '@insight/lib/components';
 import { useTranslation } from 'react-i18next';
 import { resolveAgentKind } from '../agentBrand';
 import { AgentKindIcon } from './AgentKindIcon';
@@ -38,6 +38,7 @@ import { AgentSelect } from './AgentSelect';
 import { AgentSettingsDialog } from './AgentSettingsDialog';
 import { SessionHistoryPopover } from './SessionHistoryPopover';
 import { SessionBatchExportDialog } from './SessionBatchExportDialog';
+import { CapabilityCatalog } from './CapabilityCatalog';
 
 const Container = styled.div`
     anchor-name: --insight-bot-toolbar;
@@ -71,6 +72,10 @@ const Container = styled.div`
     }
 
     .capability-indicator {
+        border: 0;
+        padding: 0;
+        background: transparent;
+        cursor: pointer;
         width: 20px;
         height: 20px;
         flex: 0 0 20px;
@@ -138,26 +143,6 @@ const Container = styled.div`
         pointer-events: none;
     }
 
-`;
-
-const CapabilityTooltipContent = styled.div`
-    display: grid;
-    gap: 8px;
-    min-width: 180px;
-
-    .title {
-        font-weight: 700;
-    }
-
-    .item {
-        display: grid;
-        gap: 2px;
-    }
-
-    .description,
-    .empty {
-        color: ${(props): string => props.theme.textColorSecondary};
-    }
 `;
 
 const AgentAvatar = styled.span`
@@ -408,27 +393,20 @@ export const SessionSidebar = (): JSX.Element => {
 
 const CapabilityIndicator = ({ capabilities }: { capabilities: AvailableCapability[] }): JSX.Element => {
     const { t } = useTranslation('insightWebAgent');
+    const [catalogOpen, setCatalogOpen] = useState(false);
     const available = capabilities.length > 0;
-    const content = <CapabilityTooltipContent>
-        <span className="title">{t('availableCapabilities')}</span>
-        {available ? capabilities.map((capability) => (
-            <span className="item" key={capability.name}>
-                <strong>{capability.name}</strong>
-                {capability.description ? <span className="description">{capability.description}</span> : null}
-            </span>
-        )) : <span className="empty">{t('noAvailableCapabilities')}</span>}
-    </CapabilityTooltipContent>;
-
-    return <Tooltip title={content}>
-        <span
-            aria-label={available ? t('capabilitiesAvailable') : t('capabilitiesUnavailable')}
+    return <>
+        <button
+            aria-label={t('capabilityCenter')}
+            title={t('capabilityCenter')}
             className={`capability-indicator${available ? ' available' : ''}`}
-            role="status"
-            tabIndex={0}
+            onClick={() => setCatalogOpen(true)}
+            type="button"
         >
             {available ? <CheckCircleOutlined aria-hidden /> : <CloseCircleOutlined aria-hidden />}
-        </span>
-    </Tooltip>;
+        </button>
+        {catalogOpen && <CapabilityCatalog capabilities={capabilities} onClose={() => setCatalogOpen(false)} />}
+    </>;
 };
 
 const getAgentIcon = (agentName: string): JSX.Element => {

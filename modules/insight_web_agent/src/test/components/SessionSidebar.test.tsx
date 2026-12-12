@@ -15,7 +15,7 @@
  * See the Mulan PSL v2 for more details.
  * -------------------------------------------------------------------------
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { useChatState } from '../../hooks/useChatState';
 import { SessionSidebar } from '../../components/SessionSidebar';
@@ -61,6 +61,30 @@ const renderSidebar = (overrides: Record<string, unknown> = {}) => {
     render(<SessionSidebar />);
     return state;
 };
+
+test('the read-only catalog distinguishes Host tools from CLI tools and bundled MCP servers', async () => {
+    renderSidebar({ availableCapabilities: [
+        { kind: 'cli', name: 'pt_snap', description: 'Snapshot analysis' },
+        { kind: 'tool', name: 'msinsight' },
+        { kind: 'tool', name: 'rag_retrieve' },
+        { kind: 'tool', name: 'publish_report' },
+        { kind: 'mcp', name: 'msprof-mcp' },
+    ] });
+    fireEvent.click(screen.getByRole('button', { name: 'Capability center' }));
+    const dialog = await screen.findByRole('dialog');
+    const group = (name: string): HTMLElement => within(dialog).getByRole('region', { name });
+    const tools = group('MSInsight built-in tools');
+    expect(tools).toHaveTextContent('msinsight');
+    expect(tools).toHaveTextContent('rag_retrieve');
+    expect(tools).toHaveTextContent('publish_report');
+    expect(group('CLI tools')).toHaveTextContent('pt_snap');
+    const servers = group('Built-in MCP servers');
+    expect(within(servers).getAllByRole('listitem')).toHaveLength(1);
+    expect(servers).toHaveTextContent('msprof-mcp');
+    expect(dialog).not.toHaveTextContent('msinsight-capabilities');
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /save|reload MCP/i })).not.toBeInTheDocument();
+});
 
 test('refreshes agents from the top-left agent picker footer', async () => {
     const state = renderSidebar();

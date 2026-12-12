@@ -20,7 +20,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { CAPABILITY_MCP_SERVER_INFO } from "../../capability-center/definitions.mjs";
-import { json } from "../../http/response.mjs";
+import { json, readJson } from "../../http/response.mjs";
 import { tokensEqual } from "../../http/security.mjs";
 import { workspaceReceiptBlock } from "../../services/workspaceTurnCorrelation.mjs";
 import { isToolDiagnosticId, normalizeToolError } from "../../utils/toolError.mjs";
@@ -40,6 +40,7 @@ export const createHttpMcpAdapter = ({ capabilityCenter, accessToken, workspaceC
             return json(res, { error: "Unauthorized" }, 401);
         }
 
+        const body = req.method === "POST" ? await readJson(req) : undefined;
         // initialize 请求没有 session header；后续请求必须携带 SDK 生成的 MCP Session ID。
         const sessionId = String(req.headers["mcp-session-id"] ?? "");
         let entry = sessionId ? sessions.get(sessionId) : undefined;
@@ -66,29 +67,38 @@ export const createHttpMcpAdapter = ({ capabilityCenter, accessToken, workspaceC
             });
         }
 
-        // HTTP 请求异常断开时关闭 MCP Server，使 SDK 的 AbortSignal 继续传播到前端 Command。
-        const closeOnDisconnect = () => {
-            if (res.writableEnded) return;
-            const activeSessionId = entry.transport.sessionId;
-            if (activeSessionId) sessions.delete(activeSessionId);
-            void entry.server.close().catch((error) => {
-                console.warn(`Failed to close disconnected MCP session: ${error.message}`);
-            });
+        // A logical MCP session outlives individual HTTP responses. Abort only
+        // this request when its response disconnects, preserving sibling calls.
+        const requestId = body?.method === "tools/call" ? body.id : undefined;
+        const controller = new AbortController();
+        if (requestId !== undefined) {
+            if (entry.requests.has(requestId)) return json(res, { error: "MCP request ID is already in use" }, 409);
+            entry.requests.set(requestId, controller);
+        }
+        const cleanup = () => {
+            if (requestId !== undefined) entry.requests.delete(requestId);
+            req.off("aborted", abort);
+            res.off("close", disconnected);
+            res.off("finish", cleanup);
         };
-        res.once("close", closeOnDisconnect);
+        const abort = () => controller.abort();
+        const disconnected = () => {
+            if (!res.writableEnded) abort();
+            cleanup();
+        };
+        req.once("aborted", abort);
+        res.once("close", disconnected);
+        res.once("finish", cleanup);
         try {
-            await entry.transport.handleRequest(req, res);
+            await entry.transport.handleRequest(req, res, body);
         } catch (error) {
+            abort();
+            cleanup();
             if (!res.headersSent) {
-                json(res, {
-                    jsonrpc: "2.0",
-                    error: { code: -32603, message: "Internal server error" },
-                    id: null,
-                }, 500);
+                json(res, { jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null }, 500);
             }
-            console.error(`HTTP MCP request failed: ${error.message}`);
+            console.error("HTTP MCP request failed: " + error.message);
         } finally {
-            res.off("close", closeOnDisconnect);
             if (!entry.transport.sessionId || req.method === "DELETE") await entry.server.close();
         }
     };
@@ -109,6 +119,7 @@ export const createHttpMcpAdapter = ({ capabilityCenter, accessToken, workspaceC
 };
 
 const createMcpSession = async ({ capabilityCenter, sessions, onInitialize, workspaceCorrelation }) => {
+    const requests = new Map();
     const server = new Server(
         CAPABILITY_MCP_SERVER_INFO,
         { capabilities: { tools: {} }, instructions: "Use the available MindStudio Insight capabilities when they are relevant to the user's task." },
@@ -117,7 +128,7 @@ const createMcpSession = async ({ capabilityCenter, sessions, onInitialize, work
         sessionIdGenerator: randomUUID,
         enableJsonResponse: true,
         onsessioninitialized(sessionId) {
-            sessions.set(sessionId, { server, transport });
+            sessions.set(sessionId, { server, transport, requests });
         },
         onsessionclosed(sessionId) {
             sessions.delete(sessionId);
@@ -128,13 +139,15 @@ const createMcpSession = async ({ capabilityCenter, sessions, onInitialize, work
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: capabilityCenter.list() }));
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
         const invocationId = randomUUID();
+        const httpController = requests.get(extra.requestId);
+        const signal = httpController ? AbortSignal.any([extra.signal, httpController.signal]) : extra.signal;
         let response;
         try {
             const result = await capabilityCenter.invoke({
                 invocationId,
                 name: request.params.name,
                 input: request.params.arguments ?? {},
-                signal: extra.signal,
+                signal,
             });
             response = capabilityResult(result);
         } catch (error) {
@@ -144,7 +157,7 @@ const createMcpSession = async ({ capabilityCenter, sessions, onInitialize, work
         return response;
     });
     await server.connect(transport);
-    return { server, transport };
+    return { server, transport, requests };
 };
 
 const capabilityResult = (result) => ({
